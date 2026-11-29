@@ -34,6 +34,7 @@ import javafx.stage.Stage;
 final class WorldFolderChooser {
     private final Stage window = new Stage();
     private final Path defaultSaves = defaultSaves();
+    private final FolderSettings folderSettings = new FolderSettings();
     private final TextField address = new TextField();
     private final Button up = new Button("上のフォルダへ");
     private final Button confirm = new Button("このワールドを選択する");
@@ -81,7 +82,10 @@ final class WorldFolderChooser {
             };
             cell.setOnMouseClicked(event -> {
                 if (event.getButton() == MouseButton.PRIMARY && event.getClickCount() == 2 && !cell.isEmpty()) {
-                    navigate(cell.getItem());
+                    Path folder = cell.getItem();
+                    if (!selectWorld(folder, onSelected)) {
+                        navigate(folder);
+                    }
                 }
             });
             return cell;
@@ -99,10 +103,7 @@ final class WorldFolderChooser {
         confirm.setOnAction(event -> {
             Path selected = folders.getSelectionModel().getSelectedItem();
             Path world = selected == null ? currentFolder : selected;
-            if (Files.isRegularFile(world.resolve("level.dat"))) {
-                onSelected.accept(world);
-                window.hide();
-            } else {
+            if (!selectWorld(world, onSelected)) {
                 message.setText("level.dat が見つかりません。ワールドのフォルダを選んでください");
             }
         });
@@ -127,12 +128,32 @@ final class WorldFolderChooser {
             double frameWidth = window.getWidth() - window.getScene().getWidth();
             window.setMinWidth(Math.ceil(content.minWidth(-1) + frameWidth));
         });
+        window.setOnHidden(event -> {
+            if (currentFolder != null) {
+                folderSettings.save(currentFolder);
+            }
+        });
+    }
+
+    private boolean selectWorld(Path folder, Consumer<Path> onSelected) {
+        if (!Files.isRegularFile(folder.resolve("level.dat"))) {
+            return false;
+        }
+        onSelected.accept(folder);
+        window.hide();
+        return true;
     }
 
     void show() {
-        Path previous = currentFolder;
+        Path previous = currentFolder == null ? folderSettings.load() : currentFolder;
         if (!navigate(previous) && !navigate(defaultSaves)) {
-            navigate(Path.of(System.getProperty("user.home")));
+            if (!navigate(Path.of(System.getProperty("user.home")))) {
+                currentFolder = null;
+                address.clear();
+                folders.getItems().clear();
+                up.setDisable(true);
+                confirm.setDisable(true);
+            }
         }
         window.show();
     }
