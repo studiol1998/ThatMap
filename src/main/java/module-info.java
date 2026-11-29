@@ -1,4 +1,4 @@
 module jp.nikukiu.thatmap {
-    requires javafx.graphics;
+    requires javafx.controls;
     exports jp.nikukiu.thatmap to javafx.graphics;
 }
