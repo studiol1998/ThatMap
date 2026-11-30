@@ -4,8 +4,16 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.UUID;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -20,12 +28,39 @@ public final class WorldReader {
     private static final int REGION_CHUNKS = 32;
     private static final int SECTOR_BYTES = 4096;
     public static final int MAP_SIZE = CHUNK_SIZE * REGION_CHUNKS;
+    private static final int CACHE_VERSION = 0x544d0001;
+    private static final Surface[] SURFACES = Surface.values();
+    private final Path cacheRoot;
+
+    public WorldReader() {
+        this(defaultCacheRoot());
+    }
+
+    public WorldReader(Path cacheRoot) {
+        this.cacheRoot = cacheRoot;
+    }
+
+    private static Path defaultCacheRoot() {
+        String local = System.getenv("LOCALAPPDATA");
+        return local == null || local.isBlank()
+                ? Path.of(System.getProperty("user.home"), ".thatmap", "map-cache")
+                : Path.of(local, "ThatMap", "map-cache");
+    }
+
+    private record CachedRegion(long[] stamps, Surface[] surface) {}
 
     public enum Surface {
         EMPTY, WATER, GRASS, DIRT, STONE, SAND, LEAVES, OTHER
     }
 
-    public record WorldMap(String name, Surface[] surface, int failedChunks) {
+    public record RegionPosition(int x, int z) {}
+
+    public record WorldMap(String name, Path regionDirectory, RegionPosition origin, RegionMap initialRegion,
+                           double centerX, double centerZ, MapCenter spawn, MapCenter player) {}
+
+    public record MapCenter(double x, double z) {}
+
+    public record RegionMap(Surface[] surface, int failedChunks) {
     }
 
     public WorldMap read(Path world) throws IOException {
@@ -43,47 +78,131 @@ public final class WorldReader {
         if (!(data.get("Version") instanceof Map<?, ?> version) || !"26.3".equals(version.get("Name"))) {
             throw new IOException("このワールドの保存形式には対応していません。（対応バージョン：26.3）");
         }
-        if (!(data.get("spawn") instanceof Map<?, ?> spawn)
-                || !"minecraft:overworld".equals(spawn.get("dimension"))
-                || !(spawn.get("pos") instanceof int[] position) || position.length != 3) {
+        Object player = data.get("Player");
+        if (player == null) {
+            player = readLatestPlayer(world.resolve("players/data"));
+        }
+        MapCenter spawn = spawnCenter(data.get("spawn"));
+        MapCenter savedPlayer = playerCenter(player);
+        MapCenter center = savedPlayer;
+        if (center == null) {
+            center = spawn;
+        }
+        if (center == null) {
             throw new IOException("ワールドスポーンを取得できないため、初期地図を表示できません。");
         }
-
-        int regionX = Math.floorDiv(position[0], MAP_SIZE);
-        int regionZ = Math.floorDiv(position[2], MAP_SIZE);
-        Path region = world.resolve("dimensions/minecraft/overworld/region")
-                .resolve("r.%d.%d.mca".formatted(regionX, regionZ));
-        return readRegion(name, region, regionX, regionZ);
+        var origin = new RegionPosition((int) Math.floor(center.x() / MAP_SIZE),
+                (int) Math.floor(center.z() / MAP_SIZE));
+        Path directory = world.resolve("dimensions/minecraft/overworld/region");
+        return new WorldMap(name, directory, origin, readRegion(directory, origin),
+                center.x(), center.z(), spawn, savedPlayer);
     }
 
-    private WorldMap readRegion(String name, Path region, int regionX, int regionZ) throws IOException {
+    private static Object readLatestPlayer(Path directory) {
+        try (var files = Files.list(directory)) {
+            Path latest = null;
+            java.nio.file.attribute.FileTime latestTime = null;
+            for (Path file : files.filter(path -> path.getFileName().toString().matches(
+                    "(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\.dat")).sorted().toList()) {
+                if (!Files.isRegularFile(file)) {
+                    continue;
+                }
+                var time = Files.getLastModifiedTime(file);
+                if (latestTime == null || time.compareTo(latestTime) > 0) {
+                    latest = file;
+                    latestTime = time;
+                }
+            }
+            if (latest != null) {
+                try (var file = Files.newInputStream(latest); var input = new GZIPInputStream(file)) {
+                    return Nbt.read(input);
+                }
+            }
+        } catch (IOException | java.io.UncheckedIOException | SecurityException ex) {
+            LOG.log(System.Logger.Level.DEBUG, "Could not read the latest player position", ex);
+        }
+        return null;
+    }
+
+    private static MapCenter playerCenter(Object value) {
+        if (value instanceof Map<?, ?> player && "minecraft:overworld".equals(player.get("Dimension"))
+                && player.get("Pos") instanceof List<?> position && position.size() == 3
+                && position.get(0) instanceof Number x && position.get(2) instanceof Number z
+                && validCoordinate(x.doubleValue()) && validCoordinate(z.doubleValue())) {
+            return new MapCenter(x.doubleValue(), z.doubleValue());
+        }
+        return null;
+    }
+
+    private static boolean validCoordinate(double coordinate) {
+        return coordinate >= Integer.MIN_VALUE && coordinate <= Integer.MAX_VALUE;
+    }
+
+    private static MapCenter spawnCenter(Object value) {
+        if (!(value instanceof Map<?, ?> spawn)
+                || !"minecraft:overworld".equals(spawn.get("dimension"))
+                || !(spawn.get("pos") instanceof int[] position) || position.length != 3) {
+            return null;
+        }
+
+        return new MapCenter(position[0] + 0.5, position[2] + 0.5);
+    }
+
+    public RegionMap readRegion(Path directory, RegionPosition position) throws IOException {
+        int regionX = position.x();
+        int regionZ = position.z();
+        Path region = directory.resolve("r.%d.%d.mca".formatted(regionX, regionZ));
+        if (Files.notExists(region)) {
+            return new RegionMap(null, 0);
+        }
         var surface = new Surface[MAP_SIZE * MAP_SIZE];
         int failures = 0;
         try (var file = new RandomAccessFile(region.toFile(), "r")) {
-            if (file.length() < 2L * SECTOR_BYTES) {
+            long length = file.length();
+            if (length == 0) {
+                return new RegionMap(null, 0);
+            }
+            if (length < 2L * SECTOR_BYTES) {
                 throw new IOException("Incomplete region header");
             }
-            var locations = new int[REGION_CHUNKS * REGION_CHUNKS];
-            for (int index = 0; index < locations.length; index++) {
-                locations[index] = file.readInt();
+            long[] stamps = readStamps(file);
+            Path cache = null;
+            CachedRegion cached = null;
+            try {
+                if (cacheRoot != null) {
+                    String key = UUID.nameUUIDFromBytes(directory.toRealPath().toString()
+                            .getBytes(StandardCharsets.UTF_8)).toString();
+                    cache = cacheRoot.resolve(key).resolve(region.getFileName() + ".cache");
+                    cached = readCache(cache);
+                }
+            } catch (IOException | SecurityException ex) {
+                LOG.log(System.Logger.Level.DEBUG, "Could not read map cache", ex);
             }
-            for (int index = 0; index < locations.length; index++) {
-                if (locations[index] == 0) {
+            for (int index = 0; index < stamps.length; index++) {
+                int location = (int) (stamps[index] >>> 32);
+                if (location == 0) {
                     continue;
                 }
                 int chunkX = index % REGION_CHUNKS;
                 int chunkZ = index / REGION_CHUNKS;
+                int destination = chunkZ * CHUNK_SIZE * MAP_SIZE + chunkX * CHUNK_SIZE;
+                if (cached != null && cached.stamps()[index] == stamps[index]) {
+                    for (int z = 0; z < CHUNK_SIZE; z++) {
+                        int row = destination + z * MAP_SIZE;
+                        System.arraycopy(cached.surface(), row, surface, row, CHUNK_SIZE);
+                    }
+                    continue;
+                }
                 int worldChunkX = regionX * REGION_CHUNKS + chunkX;
                 int worldChunkZ = regionZ * REGION_CHUNKS + chunkZ;
                 Object dataVersion = null;
                 try {
-                    var chunk = readChunk(file, locations[index]);
+                    var chunk = readChunk(file, location);
                     dataVersion = chunk.get("DataVersion");
                     validateCoordinates(chunkBody(chunk), worldChunkX, worldChunkZ);
                     Surface[] columns = readSurface(chunk);
                     for (int z = 0; z < CHUNK_SIZE; z++) {
-                        int destination = (chunkZ * CHUNK_SIZE + z) * MAP_SIZE + chunkX * CHUNK_SIZE;
-                        System.arraycopy(columns, z * CHUNK_SIZE, surface, destination, CHUNK_SIZE);
+                        System.arraycopy(columns, z * CHUNK_SIZE, surface, destination + z * MAP_SIZE, CHUNK_SIZE);
                     }
                 } catch (IOException ex) {
                     failures++;
@@ -94,11 +213,79 @@ public final class WorldReader {
                             ex.getMessage());
                 }
             }
+            if (cache != null && failures == 0 && (cached == null || !Arrays.equals(stamps, cached.stamps()))) {
+                if (file.length() == length && Arrays.equals(stamps, readStamps(file))) {
+                    writeCache(cache, stamps, surface);
+                }
+            }
         } catch (IOException ex) {
             throw new IOException("オーバーワールドのリージョンを読み込めませんでした（"
                     + region.getFileName() + "）。", ex);
         }
-        return new WorldMap(name, surface, failures);
+        return new RegionMap(surface, failures);
+    }
+
+    private static long[] readStamps(RandomAccessFile file) throws IOException {
+        file.seek(0);
+        long[] stamps = new long[REGION_CHUNKS * REGION_CHUNKS];
+        for (int index = 0; index < stamps.length; index++) {
+            stamps[index] = (long) file.readInt() << 32;
+        }
+        for (int index = 0; index < stamps.length; index++) {
+            stamps[index] |= Integer.toUnsignedLong(file.readInt());
+        }
+        return stamps;
+    }
+
+    private static CachedRegion readCache(Path cache) throws IOException {
+        if (Files.notExists(cache)) {
+            return null;
+        }
+        try (var input = new DataInputStream(new BufferedInputStream(Files.newInputStream(cache)))) {
+            if (input.readInt() != CACHE_VERSION) {
+                return null;
+            }
+            long[] stamps = new long[REGION_CHUNKS * REGION_CHUNKS];
+            for (int index = 0; index < stamps.length; index++) {
+                stamps[index] = input.readLong();
+            }
+            byte[] pixels = new byte[MAP_SIZE * MAP_SIZE];
+            input.readFully(pixels);
+            Surface[] surface = new Surface[pixels.length];
+            for (int index = 0; index < pixels.length; index++) {
+                int value = Byte.toUnsignedInt(pixels[index]);
+                if (value > SURFACES.length) {
+                    return null;
+                }
+                surface[index] = value == 0 ? null : SURFACES[value - 1];
+            }
+            return new CachedRegion(stamps, surface);
+        }
+    }
+
+    private static void writeCache(Path cache, long[] stamps, Surface[] surface) {
+        try {
+            Files.createDirectories(cache.getParent());
+            Path pending = Files.createTempFile(cache.getParent(), "region-", ".tmp");
+            try {
+                try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(pending)))) {
+                    output.writeInt(CACHE_VERSION);
+                    for (long stamp : stamps) {
+                        output.writeLong(stamp);
+                    }
+                    byte[] pixels = new byte[surface.length];
+                    for (int index = 0; index < pixels.length; index++) {
+                        pixels[index] = (byte) (surface[index] == null ? 0 : surface[index].ordinal() + 1);
+                    }
+                    output.write(pixels);
+                }
+                Files.move(pending, cache, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(pending);
+            }
+        } catch (IOException | SecurityException ex) {
+            LOG.log(System.Logger.Level.DEBUG, "Could not save map cache", ex);
+        }
     }
 
     private Map<String, Object> readChunk(RandomAccessFile file, int location) throws IOException {
