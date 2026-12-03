@@ -3,3 +3,4 @@
 *.lnk
 *.[pP][sS][dD]
 /target/
+/Minecraft_MappingTool.code-workspace
